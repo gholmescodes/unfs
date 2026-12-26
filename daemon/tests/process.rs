@@ -1,0 +1,100 @@
+//! Runs the real `unfs` binary.
+#![allow(clippy::unwrap_used)] // A panic is the right way for a test helper to fail.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Output, Stdio};
+
+const TOKEN: &str = "test-token-test-token-test-token";
+
+fn unfs(config: &str) -> (Command, tempfile::NamedTempFile) {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(config.as_bytes()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unfs"));
+    command
+        .env_remove("UNFS_API_TOKEN")
+        .env_remove("UNFS_LOG")
+        .arg("--config")
+        .arg(file.path());
+    (command, file)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serves_the_api_and_stops_cleanly_on_sigterm() {
+    let (mut command, _file) = unfs("api.listen = '127.0.0.1:0'");
+    let child = command
+        .arg("run")
+        .env("UNFS_API_TOKEN", TOKEN)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Killed(child);
+    let mut log = BufReader::new(child.0.stderr.take().unwrap());
+    let mut seen = String::new();
+    let address = loop {
+        let mut line = String::new();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "exited early: {seen}");
+        seen.push_str(&line);
+        let entry: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if let Some(address) = entry["fields"]["address"].as_str() {
+            break address.to_owned();
+        }
+    };
+    let mut stream = TcpStream::connect(&address).unwrap();
+    write!(
+        stream,
+        "GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains(r#""state":"running""#), "{response}");
+
+    let pid = child.0.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    assert!(child.0.wait().unwrap().success());
+    log.read_to_string(&mut seen).unwrap();
+    assert!(seen.contains("engine stopped"));
+    assert!(!seen.contains(TOKEN), "the token must not be logged");
+}
+
+#[test]
+fn refuses_unsafe_or_invalid_startup() {
+    let run = |config: &str, token: Option<&str>| {
+        let (mut command, _file) = unfs(config);
+        if let Some(token) = token {
+            command.env("UNFS_API_TOKEN", token);
+        }
+        let output = command.arg("run").output().unwrap();
+        assert!(!output.status.success());
+        stderr(&output)
+    };
+    assert!(run("api.listen = '0.0.0.0:0'", Some(TOKEN)).contains("loopback"));
+    assert!(run("api.listen = '127.0.0.1:0'", Some("short")).contains("at least 32"));
+    assert!(run("api.listen = '127.0.0.1:0'", None).contains("UNFS_API_TOKEN"));
+    assert!(run("engine.routing.default = ['proxy:x']", Some(TOKEN)).contains("unknown proxy"));
+}
+
+#[test]
+fn validate_prints_the_effective_configuration() {
+    let (mut command, _file) = unfs("engine.timeouts.dns_ms = 77");
+    let output = command.arg("validate").output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains("dns_ms = 77") && printed.contains("127.0.0.1:7878"));
+}

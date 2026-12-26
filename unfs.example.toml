@@ -1,0 +1,50 @@
+# Example configuration. Every setting is optional.
+# Check it with: unfs --config unfs.example.toml validate
+
+[api]
+listen = "127.0.0.1:7878"   # loopback addresses only
+
+[engine.dns]
+cache_size = 1024
+health_check_interval_secs = 0   # 0 = learn health from real queries only
+
+# Tried in order. Mixing encrypted and unencrypted resolvers is refused unless
+# engine.dns.allow_plaintext_fallback = true.
+[[engine.dns.resolvers]]
+name = "cloudflare-doh"
+protocol = "https"               # system, udp, tcp, tls or https
+address = "1.1.1.1"
+server_name = "cloudflare-dns.com"
+
+[[engine.dns.resolvers]]
+name = "quad9-dot"
+protocol = "tls"
+address = "9.9.9.9"
+server_name = "dns.quad9.net"
+
+[engine.routing]
+default = ["direct"]             # direct, tunnel, block, proxy:<name>, interface:<name>
+
+[[engine.routing.rules]]
+name = "no-ads"
+domains = ["ads.example", "*.ads.example"]
+outbounds = ["block"]
+
+# A proxy. The password is read from the environment, never from this file.
+# [[engine.proxies]]
+# name = "work"
+# protocol = "https"             # http, https or socks5
+# host = "proxy.example.com"
+# port = 443
+# auth = { username = "me", password_ref = "env:UNFS_SECRET_WORK_PROXY" }
+
+# Send everything through an existing WireGuard or VPN interface, and block all
+# traffic while it is down.
+# [engine.tunnel]
+# interface = "utun4"
+# expected_network = "10.64.0.0/16"
+# required = true
+
+[engine.diagnostics]
+history = 100
+record_targets = false           # true keeps visited names in memory

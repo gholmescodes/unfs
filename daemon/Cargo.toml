@@ -1,0 +1,32 @@
+[package]
+name = "unfs-daemon"
+description = "UNFS daemon: local management API and command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unfs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+unfs.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

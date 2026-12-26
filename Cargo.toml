@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = ["engine", "daemon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+unfs = { path = "engine" }
+
+anyhow = "1.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config", "tls-aws-lc-rs", "https-aws-lc-rs"] }
+hickory-server = { version = "0.26.4", default-features = false, features = ["tls-aws-lc-rs", "https-aws-lc-rs"] }
+http = "1.4"
+http-body-util = "0.1"
+httparse = "1.10"
+hyper = { version = "1.9", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.16"
+ipnet = { version = "2.11", features = ["serde"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-pki-types = { version = "1.14", features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2.0"
+tokio = { version = "1.49", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"
+tower = { version = "0.5", features = ["limit", "util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
+webpki-roots = "1.0"
+zeroize = "1.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+
+# Backtraces keep file and line numbers; full debug info doubles build times.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
