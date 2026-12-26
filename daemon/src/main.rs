@@ -12,7 +12,10 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-use unfs::{Engine, EngineConfig, Host, Secret};
+use unfs::config::ProxyAuth;
+use unfs::{
+    Engine, EngineConfig, EnvSecretStore, Host, LocalProxy, LocalProxyAuth, Secret, SecretStore,
+};
 
 const TOKEN_VARIABLE: &str = "UNFS_API_TOKEN";
 const MIN_TOKEN_LENGTH: usize = 32;
@@ -46,6 +49,9 @@ enum Command {
 #[serde(default, deny_unknown_fields)]
 struct DaemonConfig {
     api: ApiConfig,
+    /// Without this section, no proxy is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_proxy: Option<LocalProxyConfig>,
     engine: EngineConfig,
 }
 
@@ -54,6 +60,23 @@ struct DaemonConfig {
 struct ApiConfig {
     /// Must be a loopback address: the API is not encrypted.
     listen: SocketAddr,
+}
+
+/// A local HTTP and SOCKS5 proxy that sends other programs' traffic through the
+/// engine.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalProxyConfig {
+    /// Must be a loopback address: clients are not encrypted.
+    #[serde(default = "default_proxy_listen")]
+    listen: SocketAddr,
+    /// Without this, every program on the machine can use the proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<ProxyAuth>,
+}
+
+fn default_proxy_listen() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, 7879).into()
 }
 
 impl Default for ApiConfig {
@@ -80,10 +103,16 @@ async fn main() -> Result<()> {
         config.api.listen.ip().is_loopback(),
         "api.listen must be a loopback address such as 127.0.0.1"
     );
+    if let Some(proxy) = &config.local_proxy {
+        ensure!(
+            proxy.listen.ip().is_loopback(),
+            "local_proxy.listen must be a loopback address such as 127.0.0.1"
+        );
+    }
     // Also validates the engine configuration, for every command.
     let engine = Engine::new(config.engine.clone())?;
     match cli.command {
-        Command::Run => run(engine, config.api.listen).await,
+        Command::Run => run(engine, &config).await,
         Command::Validate => {
             println!("{}", toml::to_string_pretty(&config)?);
             Ok(())
@@ -113,18 +142,46 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-async fn run(engine: Engine, listen: SocketAddr) -> Result<()> {
+async fn run(engine: Engine, config: &DaemonConfig) -> Result<()> {
+    let listen = config.api.listen;
     let token = api_token()?;
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
     engine.start()?;
+    let local_proxy = match &config.local_proxy {
+        Some(proxy) => Some(start_local_proxy(engine.clone(), proxy).await?),
+        None => None,
+    };
     tracing::info!(address = %listener.local_addr()?, "management API listening");
     axum::serve(listener, api::router(engine.clone(), token))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    if let Some(proxy) = local_proxy {
+        proxy.shutdown().await;
+    }
     engine.shutdown().await;
     Ok(())
+}
+
+async fn start_local_proxy(engine: Engine, config: &LocalProxyConfig) -> Result<LocalProxy> {
+    let auth = match &config.auth {
+        None => None,
+        Some(auth) => {
+            let password = EnvSecretStore
+                .get(&auth.password_ref)
+                .context("local_proxy.auth")?;
+            Some(LocalProxyAuth::new(&auth.username, &password).context("local_proxy.auth")?)
+        }
+    };
+    if auth.is_none() {
+        tracing::warn!("the local proxy has no password: any program on this machine can use it");
+    }
+    let proxy = LocalProxy::bind(engine, config.listen, auth)
+        .await
+        .with_context(|| format!("cannot start the local proxy on {}", config.listen))?;
+    tracing::info!(proxy_address = %proxy.address(), "local proxy listening");
+    Ok(proxy)
 }
 
 /// Takes the API token from the environment, where the launching application

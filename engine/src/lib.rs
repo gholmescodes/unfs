@@ -23,6 +23,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod dns;
 mod engine;
+mod local_proxy;
 pub mod proxy;
 pub mod routing;
 mod secret;
@@ -36,5 +37,6 @@ pub use engine::{
     Applied, Attempt, Connection, DiagnosticsReport, Engine, EngineError, EngineState,
     EngineStatus, HttpForwarding, RouteInfo,
 };
+pub use local_proxy::{LocalProxy, LocalProxyAuth};
 pub use secret::{EnvSecretStore, Secret, SecretError, SecretRef, SecretStore};
 pub use target::{Host, Target, TargetError};
