@@ -68,6 +68,22 @@ The first byte tells SOCKS5 from HTTP. Names are passed to the engine unresolved
 Plain HTTP requests are rewritten to remove connection headers and the client's
 proxy password, and nothing identifying the proxy is added.
 
+A malformed request is refused before the engine is asked for a connection. When a
+client leaves, whatever was being done for it is cancelled.
+
+| Limit | Value |
+|---|---|
+| Clients at once, open tunnels included | 1024; others wait to be accepted |
+| Time to complete a handshake or request head, or to sit idle between requests | 30 s |
+| Silence in a tunnel after one side has finished | 60 s |
+| Silence in a tunnel while both sides are open | Unlimited, as WebSockets need |
+
+Each tunnel uses two file descriptors. macOS allows 256 per process by default in some
+environments, which is reached well before 1024 clients. New connections then wait or fail.
+
+When the daemon stops, it closes proxy traffic first and then gives API clients two
+seconds to finish.
+
 ## Changing configuration
 
 All state derived from a configuration lives in one immutable value, which
@@ -109,8 +125,14 @@ Limits to be aware of:
   OS verifiers may make network requests that UNFS cannot route.
 - **DNS answers are not validated with DNSSEC.**
 - **Without a password, any program or user on the machine can use the local proxy**,
-  including the upstream proxy or tunnel behind it. Setting one makes HTTP and SOCKS5
-  clients authenticate; browsers generally cannot do so for SOCKS5.
+  including the upstream proxy or tunnel behind it. Such a program can use the VPN, use
+  an upstream proxy without knowing its password, reach servers that only this machine
+  may reach, and have its traffic attributed to you. Loopback keeps out other
+  machines, but not other accounts on this one. Web pages cannot use it: a browser
+  cannot be made to send proxy requests to an address of the page's choosing.
+- **Setting a password** makes HTTP and SOCKS5 clients authenticate, which Chromium
+  only supports for HTTP. Attempts are not rate-limited, so use a long random value.
+  The password crosses loopback unencrypted, which an administrator could observe.
 - **The local proxy only covers what a program sends to it.** The program must be set
   up not to bypass it, for example with WebRTC, or by resolving names itself.
 - **Anyone holding the API token controls the engine**, and can turn protection off.

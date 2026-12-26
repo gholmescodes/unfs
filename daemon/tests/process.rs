@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "test-token-test-token-test-token";
 
@@ -42,6 +43,7 @@ fn serves_the_api_and_stops_cleanly_on_sigterm() {
     );
     let child = command
         .env("UNFS_SECRET_LOCAL", "local-password")
+        .env("UNFS_LOG", "trace")
         .arg("run")
         .env("UNFS_API_TOKEN", TOKEN)
         .stderr(Stdio::piped())
@@ -91,7 +93,7 @@ fn serves_the_api_and_stops_cleanly_on_sigterm() {
     log.read_to_string(&mut seen).unwrap();
     assert!(seen.contains("engine stopped"));
     assert!(!seen.contains(TOKEN), "the token must not be logged");
-    assert!(!seen.contains("local-password"));
+    assert!(!seen.contains("local-password") && !seen.contains("dTpsb2NhbC1wYXNzd29yZA"));
 }
 
 #[test]
@@ -123,4 +125,53 @@ fn validate_prints_the_effective_configuration() {
     assert!(output.status.success(), "{}", stderr(&output));
     let printed = String::from_utf8(output.stdout).unwrap();
     assert!(printed.contains("dns_ms = 77") && printed.contains("127.0.0.1:7878"));
+}
+
+#[test]
+fn stops_promptly_despite_open_tunnels_and_stuck_clients() {
+    let (mut command, _file) =
+        unfs("api.listen = '127.0.0.1:0'\n[local_proxy]\nlisten = '127.0.0.1:0'");
+    let child = command
+        .arg("run")
+        .env("UNFS_API_TOKEN", TOKEN)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Killed(child);
+    let mut log = BufReader::new(child.0.stderr.take().unwrap());
+    let mut proxy = None;
+    let api = loop {
+        let mut line = String::new();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "exited early");
+        let entry: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let field = |name: &str| entry["fields"][name].as_str().map(str::to_owned);
+        proxy = proxy.or(field("proxy_address"));
+        if let Some(address) = field("address") {
+            break address;
+        }
+    };
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut tunnel = TcpStream::connect(proxy.unwrap()).unwrap();
+    let target = server.local_addr().unwrap();
+    write!(tunnel, "CONNECT {target} HTTP/1.1\r\n\r\n").unwrap();
+    let mut answer = [0; 12];
+    tunnel.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+    // Never finishes its request.
+    let mut stuck = TcpStream::connect(api).unwrap();
+    write!(stuck, "GET /health HTTP/1.1\r\nHost:").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    let pid = child.0.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success());
 }

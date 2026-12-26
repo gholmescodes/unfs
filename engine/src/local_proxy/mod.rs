@@ -6,6 +6,8 @@
 
 mod http;
 mod socks5;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 use std::io;
@@ -16,21 +18,37 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
-use crate::{Connection, Engine, Secret};
+use crate::{Engine, Secret};
 
-/// Further clients wait in the operating system's queue.
-const MAX_CLIENTS: usize = 1024;
-/// How long a client may take over a handshake or request head. Also how long
-/// an idle HTTP connection is kept open.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Counts tunnels as well as clients still in a handshake. Further clients
+    /// wait in the operating system's queue.
+    clients: usize,
+    /// How long a client may take over a handshake or request head. Also how
+    /// long an idle HTTP connection is kept open.
+    client_timeout: Duration,
+    /// How long a tunnel may be silent once one side has finished.
+    half_open_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            clients: 1024,
+            client_timeout: Duration::from_secs(30),
+            half_open_timeout: Duration::from_secs(60),
+        }
+    }
+}
 
 /// Credentials that clients of a [`LocalProxy`] must present.
 pub struct LocalProxyAuth {
@@ -85,6 +103,7 @@ impl fmt::Debug for LocalProxyAuth {
 struct Shared {
     engine: Engine,
     auth: Option<LocalProxyAuth>,
+    limits: Limits,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -125,6 +144,15 @@ impl LocalProxy {
         address: SocketAddr,
         auth: Option<LocalProxyAuth>,
     ) -> io::Result<Self> {
+        Self::bind_with(engine, address, auth, Limits::default()).await
+    }
+
+    async fn bind_with(
+        engine: Engine,
+        address: SocketAddr,
+        auth: Option<LocalProxyAuth>,
+        limits: Limits,
+    ) -> io::Result<Self> {
         if !address.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -138,6 +166,7 @@ impl LocalProxy {
         let shared = Arc::new(Shared {
             engine,
             auth,
+            limits,
             cancel: cancel.clone(),
             tasks: tasks.clone(),
         });
@@ -168,7 +197,7 @@ impl Drop for LocalProxy {
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
-    let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let clients = Arc::new(Semaphore::new(shared.limits.clients));
     while let Ok(permit) = clients.clone().acquire_owned().await {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -180,17 +209,15 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
             }
         };
         let client = shared.clone();
-        shared.spawn(async move {
-            serve(stream, client).await;
-            drop(permit);
-        });
+        shared.spawn(serve(stream, client, permit));
     }
 }
 
-async fn serve(stream: TcpStream, shared: Arc<Shared>) {
+/// `permit` must be held for as long as the client is connected.
+async fn serve(stream: TcpStream, shared: Arc<Shared>, permit: OwnedSemaphorePermit) {
     let _ = stream.set_nodelay(true);
     let mut first = [0];
-    match timeout(CLIENT_TIMEOUT, stream.peek(&mut first)).await {
+    match timeout(shared.limits.client_timeout, stream.peek(&mut first)).await {
         Ok(Ok(1)) => {}
         _ => return,
     }
@@ -199,12 +226,67 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) {
             tracing::debug!(kind = ?error.kind(), "SOCKS5 client failed");
         }
     } else {
-        http::serve(stream, shared).await;
+        http::serve(stream, shared, permit).await;
     }
 }
 
 /// Copies in both directions until both sides finish or either one fails.
-async fn relay(mut client: impl AsyncRead + AsyncWrite + Unpin, mut upstream: Connection) {
+///
+/// A tunnel may be idle for as long as both sides are open. Once one side has
+/// finished, the other must keep making progress: a client that has gone away
+/// looks the same as one that only stopped sending, and must not be kept
+/// waiting for by a silent upstream.
+async fn relay(
+    client: impl AsyncRead + AsyncWrite,
+    upstream: impl AsyncRead + AsyncWrite,
+    half_open_timeout: Duration,
+) {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
+    let finished = CancellationToken::new();
     // Failures here are ordinary: peers disconnect, or the policy changes.
-    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::try_join!(
+        copy(
+            &mut from_client,
+            &mut to_upstream,
+            &finished,
+            half_open_timeout
+        ),
+        copy(
+            &mut from_upstream,
+            &mut to_client,
+            &finished,
+            half_open_timeout
+        ),
+    );
+}
+
+async fn copy(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    finished: &CancellationToken,
+    half_open_timeout: Duration,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        let step = async {
+            let count = from.read(&mut buffer).await?;
+            to.write_all(&buffer[..count]).await?;
+            to.flush().await?;
+            io::Result::Ok(count)
+        };
+        let stalled = async {
+            finished.cancelled().await;
+            tokio::time::sleep(half_open_timeout).await;
+        };
+        let count = tokio::select! {
+            count = step => count?,
+            () = stalled => return Err(io::ErrorKind::TimedOut.into()),
+        };
+        if count == 0 {
+            break;
+        }
+    }
+    finished.cancel();
+    to.shutdown().await
 }

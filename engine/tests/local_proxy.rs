@@ -1,6 +1,6 @@
 //! Clients talk to the local proxy over raw sockets, so that the tests see the
 //! exact bytes on both sides.
-#![allow(clippy::unwrap_used)] // Test helpers may panic.
+#![allow(clippy::unwrap_used, clippy::expect_used)] // Test helpers may panic.
 
 mod common;
 
@@ -384,4 +384,297 @@ fn credentials_that_cannot_be_transmitted_are_refused() {
     for (user, password) in [("", "x"), ("a:b", "x"), ("a", ""), ("a", &*"x".repeat(256))] {
         assert!(LocalProxyAuth::new(user, &Secret::new(password)).is_err());
     }
+}
+
+/// Sends raw bytes, leaves the connection open, and returns everything received
+/// until the proxy closes it. A connection reset is an error: it can destroy a
+/// reply before the client has read it.
+async fn send_raw(proxy: &LocalProxy, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+    stream.write_all(bytes).await.unwrap();
+    let mut answer = Vec::new();
+    timeout(LIMIT, stream.read_to_end(&mut answer))
+        .await
+        .expect("the proxy must close the connection")
+        .expect("the proxy must not reset the connection");
+    answer
+}
+
+fn refusal(code: u8) -> Vec<u8> {
+    [&[5, 0][..], &[5, code, 0, 1, 0, 0, 0, 0, 0, 0]].concat()
+}
+
+#[tokio::test]
+async fn malformed_socks5_messages_get_an_error_reply() {
+    let engine = start("");
+    let proxy = listen(&engine).await;
+    let ipv4 = [1, 127, 0, 0, 1, 0, 80];
+    for (case, request, code) in [
+        ("version 4", [&[4, 1, 0][..], &ipv4].concat(), 1),
+        ("version 0", [&[0, 1, 0][..], &ipv4].concat(), 1),
+        ("reserved 1", [&[5, 1, 1][..], &ipv4].concat(), 1),
+        ("reserved 255", [&[5, 1, 255][..], &ipv4].concat(), 1),
+        ("BIND", [&[5, 2, 0][..], &ipv4].concat(), 7),
+        ("UDP ASSOCIATE", [&[5, 3, 0][..], &ipv4].concat(), 7),
+        ("command 0", [&[5, 0, 0][..], &ipv4].concat(), 7),
+        ("port 0", vec![5, 1, 0, 1, 127, 0, 0, 1, 0, 0], 1),
+        ("empty name", vec![5, 1, 0, 3, 0, 0, 80], 1),
+        ("name not UTF-8", vec![5, 1, 0, 3, 2, 0xff, 0xfe, 0, 80], 1),
+        (
+            "address type 0",
+            vec![5, 1, 0, 0, 127, 0, 0, 1, 0, 80, 1, 2, 3],
+            8,
+        ),
+        (
+            "address type 2",
+            vec![5, 1, 0, 2, 127, 0, 0, 1, 0, 80, 1, 2, 3],
+            8,
+        ),
+    ] {
+        let message = [&[5, 1, 0][..], &request].concat();
+        assert_eq!(send_raw(&proxy, &message).await, refusal(code), "{case}");
+    }
+    assert_eq!(engine.diagnostics().connections.opened, 0);
+}
+
+#[tokio::test]
+async fn invalid_socks5_greetings_are_refused() {
+    let engine = start("");
+    let proxy = listen(&engine).await;
+    for version in [0, 1, 4, 6, 255] {
+        let request = [version, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+        let answer = send_raw(&proxy, &request).await;
+        assert_ne!(answer.first(), Some(&5), "version {version}: {answer:?}");
+    }
+    // No methods at all, and only ones the proxy does not offer.
+    assert_eq!(send_raw(&proxy, &[5, 0]).await, [5, 0xff]);
+    assert_eq!(send_raw(&proxy, &[5, 2, 1, 2, 9, 9]).await, [5, 0xff]);
+    assert_eq!(engine.diagnostics().connections.opened, 0);
+}
+
+#[tokio::test]
+async fn malformed_socks5_passwords_are_refused() {
+    let engine = start("");
+    let proxy = listen_with_password(&engine).await;
+    let field = |value: &str| [&[value.len() as u8], value.as_bytes()].concat();
+    let connect = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+    for (case, version, user, password) in [
+        ("wrong password", 1, USER, "wrong"),
+        ("wrong user", 1, "mallory", PASSWORD),
+        ("empty", 1, "", ""),
+        ("wrong version", 5, USER, PASSWORD),
+    ] {
+        // The request is sent early, in the hope that the proxy acts on it.
+        let message = [
+            &[5, 1, 2, version][..],
+            &field(user),
+            &field(password),
+            &connect,
+        ]
+        .concat();
+        assert_eq!(send_raw(&proxy, &message).await, [5, 2, 1, 1], "{case}");
+    }
+    assert_eq!(engine.diagnostics().connections.opened, 0);
+}
+
+#[tokio::test]
+async fn truncated_socks5_handshakes_are_harmless() {
+    let engine = start("");
+    let proxy = listen(&engine).await;
+    let server = echo().await;
+    let mut message = vec![5, 1, 0, 5, 1, 0, 3, 9];
+    message.extend_from_slice(b"127.0.0.1");
+    message.extend_from_slice(&server.port().to_be_bytes());
+    for length in 0..message.len() {
+        let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+        stream.write_all(&message[..length]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_closed_eventually(&mut stream).await;
+    }
+    assert_eq!(engine.diagnostics().connections.opened, 0);
+    let (mut stream, code) = socks5(&proxy, 1, "127.0.0.1", server.port()).await;
+    assert_eq!(code, 0);
+    assert_echoes(&mut stream).await;
+}
+
+async fn assert_closed_eventually(stream: &mut TcpStream) {
+    let mut rest = Vec::new();
+    let _ = timeout(LIMIT, stream.read_to_end(&mut rest)).await.unwrap();
+}
+
+#[tokio::test]
+async fn socks5_addresses_and_ports_are_read_correctly() {
+    let (upstream, log) = socks5_proxy(echo().await, false).await;
+    let engine = start(&format!(
+        "routing.default = ['proxy:up']\n{}",
+        proxy("up", "socks5", upstream, None)
+    ));
+    let local = listen(&engine).await;
+    let ipv6 = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for address in [
+        &[1, 192, 0, 2, 7][..],
+        &[&[4][..], &ipv6].concat(),
+        b"\x03\x09site.test",
+    ] {
+        let mut stream = TcpStream::connect(local.address()).await.unwrap();
+        let message = [&[5, 1, 0, 5, 1, 0][..], address, &[0x12, 0x34]].concat();
+        stream.write_all(&message).await.unwrap();
+        let mut answer = [0; 12];
+        stream.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer[..4], [5, 0, 5, 0]);
+        assert_echoes(&mut stream).await;
+    }
+    assert_eq!(
+        entries(&log),
+        [
+            "ipv4:192.0.2.7:4660",
+            "ipv6:2001:db8::1:4660",
+            "name:site.test:4660"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn malformed_http_requests_never_open_a_connection() {
+    let engine = start("");
+    let proxy = listen(&engine).await;
+    let (server, log) = origin(None).await;
+    let oversized = format!(
+        "GET http://{server}/ HTTP/1.1\r\nX: {}\r\n\r\n",
+        "x".repeat(1 << 20)
+    );
+    for (request, status) in [
+        (format!("CONNECT {} HTTP/1.1\r\n\r\n", server.ip()), "400"),
+        (format!("CONNECT {}:0 HTTP/1.1\r\n\r\n", server.ip()), "400"),
+        (
+            format!("CONNECT {}:99999 HTTP/1.1\r\n\r\n", server.ip()),
+            "400",
+        ),
+        (format!("CONNECT user@{server} HTTP/1.1\r\n\r\n"), "400"),
+        (format!("CONNECT http://{server}/ HTTP/1.1\r\n\r\n"), "400"),
+        (
+            format!("GET http://user:pw@{server}/ HTTP/1.1\r\n\r\n"),
+            "400",
+        ),
+        (format!("GET ftp://{server}/ HTTP/1.1\r\n\r\n"), "400"),
+        (format!("GET {server} HTTP/1.1\r\n\r\n"), "400"),
+        ("OPTIONS * HTTP/1.1\r\n\r\n".into(), "400"),
+        (format!("GET http://{server}/ HTTP/9.9\r\n\r\n"), "400"),
+        (format!("GET http://{server}/ a HTTP/1.1\r\n\r\n"), "400"),
+        (
+            format!("GET http://{server}/ HTTP/1.1\r\nbad header\r\n\r\n"),
+            "400",
+        ),
+        (
+            format!("POST http://{server}/ HTTP/1.1\r\nContent-Length: x\r\n\r\n"),
+            "400",
+        ),
+        (
+            format!(
+                "POST http://{server}/ HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+            ),
+            "501",
+        ),
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".into(), "4"),
+        (oversized, "431"),
+    ] {
+        let line: String = request.chars().take(60).collect();
+        // Ask for the connection to close, so that the answer has an end.
+        let request = request.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+        let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+        // Writing an oversized request fails once the proxy gives up on it.
+        let _ = stream.write_all(request.as_bytes()).await;
+        let mut answer = Vec::new();
+        let read = timeout(LIMIT, stream.read_to_end(&mut answer)).await;
+        assert!(read.is_ok(), "{line}: still open");
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")) || status == "431",
+            "{line}: {answer}"
+        );
+        assert!(!answer.contains(" 200 "), "{line}: {answer}");
+    }
+    assert_eq!(engine.diagnostics().connections.opened, 0);
+    assert!(entries(&log).is_empty());
+}
+
+/// A server that accepts connections and never answers. Returns the accepted
+/// connections.
+async fn silent() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<TcpStream>) {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = sender.send(stream);
+        }
+    });
+    (address, receiver)
+}
+
+#[tokio::test]
+async fn timeouts_are_reported_as_such() {
+    let (upstream, _accepted) = silent().await;
+    let engine = start(&format!(
+        "routing.default = ['proxy:up']\ntimeouts.handshake_ms = 100\n{}",
+        proxy("up", "http", upstream, None)
+    ));
+    let local = listen(&engine).await;
+    let answer = exchange(
+        &local,
+        "CONNECT site.test:443 HTTP/1.1\r\nConnection: close\r\n\r\n",
+    );
+    let answer = answer.await;
+    assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_early_releases_the_upstream() {
+    let (upstream, mut accepted) = silent().await;
+    let engine = start(&format!(
+        "[[routing.rules]]\nname='stuck'\ndomains=['stuck.test']\noutbounds=['proxy:up']\n{}",
+        proxy("up", "http", upstream, None)
+    ));
+    let local = listen(&engine).await;
+    // Leaves while the engine is still connecting, or waiting for an answer.
+    let mut named = vec![5, 1, 0, 5, 1, 0, 3, 10];
+    named.extend_from_slice(b"stuck.test\x01\xbb");
+    for (case, message) in [
+        ("SOCKS5", named),
+        (
+            "CONNECT",
+            b"CONNECT stuck.test:443 HTTP/1.1\r\n\r\n".to_vec(),
+        ),
+        (
+            "GET",
+            format!("GET http://{upstream}/ HTTP/1.1\r\n\r\n").into_bytes(),
+        ),
+    ] {
+        let mut client = TcpStream::connect(local.address()).await.unwrap();
+        client.write_all(&message).await.unwrap();
+        let mut server = timeout(LIMIT, accepted.recv()).await.unwrap().unwrap();
+        assert!(server.read(&mut [0; 1024]).await.unwrap() > 0);
+        drop(client);
+        let left = timeout(Duration::from_secs(2), server.read(&mut [0; 1024])).await;
+        assert!(matches!(left, Ok(Ok(0) | Err(_))), "{case}: {left:?}");
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_engine_closes_tunnels_and_refuses_new_ones() {
+    let engine = start("");
+    let proxy = listen(&engine).await;
+    let server = echo().await;
+    let mut http = http_tunnel(&proxy, &server.to_string()).await;
+    let (mut socks, _) = socks5(&proxy, 1, "127.0.0.1", server.port()).await;
+    assert_echoes(&mut http).await;
+    assert_echoes(&mut socks).await;
+
+    timeout(LIMIT, engine.shutdown()).await.unwrap();
+    assert_closed(&mut http).await;
+    assert_closed(&mut socks).await;
+    let answer = get(&proxy, &format!("http://{server}/")).await;
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert_eq!(socks5(&proxy, 1, "127.0.0.1", server.port()).await.1, 1);
+    timeout(LIMIT, proxy.shutdown()).await.unwrap();
 }

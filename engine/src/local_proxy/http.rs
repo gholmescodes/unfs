@@ -18,8 +18,9 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 
-use super::{CLIENT_TIMEOUT, Shared, relay};
+use super::{Shared, relay};
 use crate::{EngineError, Target};
 
 type Body = BoxBody<Bytes, hyper::Error>;
@@ -36,14 +37,16 @@ const HOP_BY_HOP: [HeaderName; 8] = [
     UPGRADE,
 ];
 
-pub(super) async fn serve(stream: TcpStream, shared: Arc<Shared>) {
+pub(super) async fn serve(stream: TcpStream, shared: Arc<Shared>, permit: OwnedSemaphorePermit) {
+    let client_timeout = shared.limits.client_timeout;
+    let permit = Arc::new(permit);
     let service = service_fn(move |request| {
-        let shared = shared.clone();
-        async move { Ok::<_, Infallible>(handle(request, &shared).await) }
+        let (shared, permit) = (shared.clone(), permit.clone());
+        async move { Ok::<_, Infallible>(handle(request, &shared, permit).await) }
     });
     let result = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(CLIENT_TIMEOUT)
+        .header_read_timeout(client_timeout)
         .preserve_header_case(true)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades()
@@ -53,7 +56,11 @@ pub(super) async fn serve(stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
-async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Body> {
+async fn handle(
+    request: Request<Incoming>,
+    shared: &Shared,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Response<Body> {
     if let Some(auth) = &shared.auth {
         let accepted = request
             .headers()
@@ -72,25 +79,37 @@ async fn handle(request: Request<Incoming>, shared: &Shared) -> Response<Body> {
         }
     }
     if request.method() == Method::CONNECT {
-        connect(request, shared).await
+        connect(request, shared, permit).await
     } else {
         forward(request, shared).await
     }
 }
 
-async fn connect(request: Request<Incoming>, shared: &Shared) -> Response<Body> {
-    let Some(target) = target(request.uri(), None) else {
+async fn connect(
+    request: Request<Incoming>,
+    shared: &Shared,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Response<Body> {
+    // Only `host:port` is valid here, not a URL.
+    let target = match request.uri().scheme() {
+        None => target(request.uri(), None),
+        Some(_) => None,
+    };
+    let Some(target) = target else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_target");
     };
     let upstream = match shared.engine.connect(&target).await {
         Ok(upstream) => upstream,
         Err(error) => return refuse_with(&error),
     };
+    let half_open_timeout = shared.limits.half_open_timeout;
     shared.spawn(async move {
         // Completes once the response below has been sent.
         if let Ok(client) = hyper::upgrade::on(request).await {
-            relay(TokioIo::new(client), upstream).await;
+            relay(TokioIo::new(client), upstream, half_open_timeout).await;
         }
+        // `serve` returns when the tunnel opens, but the client still counts.
+        drop(permit);
     });
     Response::new(empty())
 }
@@ -104,6 +123,9 @@ async fn forward(mut request: Request<Incoming>, shared: &Shared) -> Response<Bo
     let Some(target) = target(request.uri(), Some(80)) else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_target");
     };
+    if !is_only_chunked(request.headers()) {
+        return refuse(StatusCode::NOT_IMPLEMENTED, "unsupported_transfer_encoding");
+    }
     let connection = match shared.engine.connect_http(&target).await {
         Ok(connection) => connection,
         Err(error) => return refuse_with(&error),
@@ -147,7 +169,10 @@ async fn forward(mut request: Request<Incoming>, shared: &Shared) -> Response<Bo
     });
     match sender.send_request(request).await {
         // Upgrades are never requested, so an upstream must not switch.
-        Ok(response) if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
+        Ok(response)
+            if response.status() != StatusCode::SWITCHING_PROTOCOLS
+                && is_only_chunked(response.headers()) =>
+        {
             let mut response = response.map(BodyExt::boxed);
             *response.version_mut() = Version::HTTP_11;
             strip_hop_by_hop(response.headers_mut());
@@ -158,11 +183,29 @@ async fn forward(mut request: Request<Incoming>, shared: &Shared) -> Response<Bo
 }
 
 fn target(uri: &Uri, default_port: Option<u16>) -> Option<Target> {
-    let port = match uri.authority()?.port() {
+    let authority = uri.authority()?;
+    // Credentials in a URL are obsolete, and mostly used to disguise the host.
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let port = match authority.port() {
         Some(port) => port.as_str().parse().ok()?,
-        None => default_port?,
+        // `port` is also `None` for an invalid port, such as 99999.
+        None if authority.as_str() == authority.host() => default_port?,
+        None => return None,
     };
-    Target::new(uri.host()?, port).ok()
+    Target::new(authority.host(), port).ok()
+}
+
+/// Whether the body can be passed on after removing `Transfer-Encoding`. Hyper
+/// undoes chunking, but would leave any other encoding in place unannounced.
+fn is_only_chunked(headers: &HeaderMap) -> bool {
+    headers.get_all(TRANSFER_ENCODING).iter().all(|value| {
+        value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"chunked")
+    })
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
@@ -205,10 +248,12 @@ fn refuse(status: StatusCode, code: &str) -> Response<Body> {
 fn refuse_with(error: &EngineError) -> Response<Body> {
     let status = match error {
         EngineError::Routing(_) => StatusCode::FORBIDDEN,
-        EngineError::Blocked(_) | EngineError::NotRunning | EngineError::Superseded => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        _ => StatusCode::BAD_GATEWAY,
+        EngineError::NotRunning | EngineError::Superseded => StatusCode::SERVICE_UNAVAILABLE,
+        _ => match error.code() {
+            "egress_blocked" => StatusCode::SERVICE_UNAVAILABLE,
+            "timeout" | "proxy_timeout" => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        },
     };
     refuse(status, error.code())
 }
