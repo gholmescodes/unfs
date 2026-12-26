@@ -86,6 +86,7 @@ passwords from an OS keychain.
 ```
 engine/   the `unfs` library, one module per area
 daemon/   the `unfs` command and management API
+compat/   filtering compatibility test suite
 docs/     architecture and security notes
 ```
 
@@ -104,6 +105,19 @@ need no internet access. Before submitting a change, also run:
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+### Filtering compatibility
+
+`unfs-compat` checks how UNFS behaves alongside DNS, TLS and proxy filters, and
+helps tell where a failure comes from:
+
+```bash
+cargo run -p unfs-compat -- simulate
+```
+
+See [docs/compatibility.md](docs/compatibility.md) for reports, testing in
+authorized environments, and GoGuardian. Compatibility with GoGuardian has not been
+established.
 
 ## What works
 

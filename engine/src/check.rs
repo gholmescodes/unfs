@@ -1,10 +1,10 @@
-//! End-to-end connectivity checks: one real HTTP request along the configured
-//! route, with timings for each step.
+//! Simple HTTP requests along the configured route, with timings for each step.
+//! Meant for connectivity checks and diagnostics, not as a general HTTP client.
 
 use std::time::Instant;
 
 use http::header::{ACCEPT, CONNECTION, HOST, PROXY_AUTHORIZATION, USER_AGENT};
-use http::{Request, Uri};
+use http::{HeaderMap, Request, Uri};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -62,9 +62,32 @@ pub struct CheckReport {
     pub timings: CheckTimings,
 }
 
+/// A response from [`Engine::get`].
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    /// Redirects are not followed.
+    pub status: u16,
+    pub headers: HeaderMap,
+    /// The first 64 KiB of the body.
+    pub body: Vec<u8>,
+    pub route: RouteInfo,
+    pub timings: CheckTimings,
+}
+
 impl Engine {
     /// Fetches `url` over the configured route and reports how it went.
     pub async fn check(&self, url: &str) -> Result<CheckReport, CheckError> {
+        let response = self.get(url).await?;
+        Ok(CheckReport {
+            http_status: response.status,
+            body_bytes: response.body.len(),
+            route: response.route,
+            timings: response.timings,
+        })
+    }
+
+    /// Sends one `GET` request and returns the response.
+    pub async fn get(&self, url: &str) -> Result<HttpResponse, CheckError> {
         let url = Url::parse(url).map_err(|_| CheckError::InvalidUrl)?;
         let tls = match url.scheme() {
             "https" => true,
@@ -88,7 +111,7 @@ impl Engine {
         url: &Url,
         target: &Target,
         tls: bool,
-    ) -> Result<CheckReport, CheckError> {
+    ) -> Result<HttpResponse, CheckError> {
         let started = Instant::now();
         let (stream, route, forwarding): (BoxedStream, _, _) = if tls {
             let (stream, route) = self.connect_tls(target, &[b"http/1.1"]).await?;
@@ -112,19 +135,22 @@ impl Engine {
                 .await
                 .map_err(|e| http_error(&e))?;
             let response_ms = millis(sent.elapsed());
-            let http_status = response.status().as_u16();
-            let mut body = response.into_body();
-            let mut body_bytes = 0;
-            while body_bytes < MAX_BODY {
-                let Some(frame) = body.frame().await else {
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let mut incoming = response.into_body();
+            let mut body = Vec::new();
+            while body.len() < MAX_BODY {
+                let Some(frame) = incoming.frame().await else {
                     break;
                 };
                 let frame = frame.map_err(|e| http_error(&e))?;
-                body_bytes += frame.data_ref().map_or(0, Bytes::len);
+                body.extend_from_slice(frame.data_ref().map_or(&[], Bytes::as_ref));
             }
-            Ok(CheckReport {
-                http_status,
-                body_bytes: body_bytes.min(MAX_BODY),
+            body.truncate(MAX_BODY);
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
                 timings: CheckTimings {
                     connect_ms: route.connect_ms,
                     response_ms,

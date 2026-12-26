@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["engine", "daemon"]
+members = ["engine", "daemon", "compat"]
 
 [workspace.package]
 version = "0.1.0"
@@ -45,6 +45,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2.5"
 webpki-roots = "1.0"
+x509-parser = "0.18"
 zeroize = "1.8"
 
 [workspace.lints.rust]

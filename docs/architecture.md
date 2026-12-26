@@ -1,11 +1,12 @@
 # Architecture
 
-## Two crates
+## Crates
 
 `engine/` is the library (`unfs`). It knows nothing about the daemon, and runs on
 the Tokio runtime of whatever application embeds it. `daemon/` adds a command line
 and an HTTP API on top of the library's public API, and has no networking logic of
-its own.
+its own. `compat/` is a separate test tool built on the same public API; see
+[compatibility.md](compatibility.md).
 
 | Engine module | Responsibility |
 |---|---|

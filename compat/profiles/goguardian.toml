@@ -1,0 +1,51 @@
+# Test profile for environments that use GoGuardian.
+#
+# Use it only with the permission of the organization that runs the filter. Copy
+# it, then replace the sites below with ones the administrator has chosen.
+#
+# This profile has NOT been validated against a real GoGuardian deployment. The
+# sign below comes from GoGuardian's public documentation; anything else must be
+# added from what an authorized environment actually shows.
+
+name = "GoGuardian"
+description = "GoGuardian extension, GoGuardian App or GoGuardian DNS"
+
+# Sites the administrator confirms are allowed.
+controls = ["https://example.com/", "https://www.iana.org/"]
+
+# For each site, the administrator says what the policy should do. Open the same
+# URL in the managed browser and record the result as "works" or "blocked".
+#
+# [[sites]]
+# url = "https://allowed.example/"
+# expect = "reachable"
+# browser = "works"
+#
+# [[sites]]
+# url = "https://blocked.example/"
+# expect = "filtered"
+# browser = "blocked"
+
+[signs]
+# DNS filters commonly answer with these.
+sinkholes = ["0.0.0.0", "::", "127.0.0.1", "::1"]
+
+# Documented: on HTTPS sites, a GoGuardian DNS block may present a certificate
+# from this name.
+# https://docs.goguardian.com/products/admin/block-pages
+[[signs.certificate]]
+contains = "blocked.com-default.ws"
+indicates = "network_filtering"
+
+# If the administrator tells you the name of the CA that the GoGuardian App uses
+# for local TLS inspection, add it here:
+#
+# [[signs.certificate]]
+# contains = "<CA name>"
+# indicates = "device_filtering"
+#
+# Text from the organization's own block page, which it can customize:
+#
+# [[signs.body]]
+# contains = "<text>"
+# indicates = "undetermined"

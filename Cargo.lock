@@ -2098,6 +2098,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "unfs-compat"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "unfs",
+ "url",
+ "x509-parser",
+]
+
+[[package]]
 name = "unfs-daemon"
 version = "0.1.0"
 dependencies = [
