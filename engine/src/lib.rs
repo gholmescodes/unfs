@@ -30,7 +30,7 @@ mod target;
 pub mod transport;
 pub mod tunnel;
 
-pub use check::{CheckError, CheckReport, CheckTimings};
+pub use check::{CheckError, CheckReport, CheckTimings, HttpResponse};
 pub use config::{ConfigError, ConfigIssue, EngineConfig};
 pub use engine::{
     Applied, Attempt, Connection, DiagnosticsReport, Engine, EngineError, EngineState,

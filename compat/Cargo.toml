@@ -1,0 +1,27 @@
+[package]
+name = "unfs-compat"
+description = "UNFS filtering compatibility test suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+unfs.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-rustls.workspace = true
+toml.workspace = true
+url.workspace = true
+x509-parser.workspace = true
