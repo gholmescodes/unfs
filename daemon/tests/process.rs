@@ -35,8 +35,13 @@ impl Drop for Killed {
 
 #[test]
 fn serves_the_api_and_stops_cleanly_on_sigterm() {
-    let (mut command, _file) = unfs("api.listen = '127.0.0.1:0'");
+    let (mut command, _file) = unfs(
+        "api.listen = '127.0.0.1:0'\n\
+         [local_proxy]\nlisten = '127.0.0.1:0'\n\
+         auth = { username = 'u', password_ref = 'env:UNFS_SECRET_LOCAL' }",
+    );
     let child = command
+        .env("UNFS_SECRET_LOCAL", "local-password")
         .arg("run")
         .env("UNFS_API_TOKEN", TOKEN)
         .stderr(Stdio::piped())
@@ -45,11 +50,15 @@ fn serves_the_api_and_stops_cleanly_on_sigterm() {
     let mut child = Killed(child);
     let mut log = BufReader::new(child.0.stderr.take().unwrap());
     let mut seen = String::new();
+    let mut proxy = None;
     let address = loop {
         let mut line = String::new();
         assert_ne!(log.read_line(&mut line).unwrap(), 0, "exited early: {seen}");
         seen.push_str(&line);
         let entry: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if let Some(address) = entry["fields"]["proxy_address"].as_str() {
+            proxy = Some(address.to_owned());
+        }
         if let Some(address) = entry["fields"]["address"].as_str() {
             break address.to_owned();
         }
@@ -65,12 +74,24 @@ fn serves_the_api_and_stops_cleanly_on_sigterm() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains(r#""state":"running""#), "{response}");
 
+    // Fetches the API through the local proxy, using `u:local-password`.
+    let mut stream = TcpStream::connect(proxy.unwrap()).unwrap();
+    write!(
+        stream,
+        "GET http://{address}/health HTTP/1.1\r\nHost: {address}\r\nProxy-Authorization: Basic dTpsb2NhbC1wYXNzd29yZA==\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
     let pid = child.0.id().to_string();
     assert!(Command::new("kill").arg(&pid).status().unwrap().success());
     assert!(child.0.wait().unwrap().success());
     log.read_to_string(&mut seen).unwrap();
     assert!(seen.contains("engine stopped"));
     assert!(!seen.contains(TOKEN), "the token must not be logged");
+    assert!(!seen.contains("local-password"));
 }
 
 #[test]
@@ -87,6 +108,11 @@ fn refuses_unsafe_or_invalid_startup() {
     assert!(run("api.listen = '0.0.0.0:0'", Some(TOKEN)).contains("loopback"));
     assert!(run("api.listen = '127.0.0.1:0'", Some("short")).contains("at least 32"));
     assert!(run("api.listen = '127.0.0.1:0'", None).contains("UNFS_API_TOKEN"));
+    let open = "api.listen = '127.0.0.1:0'\nlocal_proxy.listen = '0.0.0.0:0'";
+    assert!(run(open, Some(TOKEN)).contains("loopback"));
+    let missing = "api.listen = '127.0.0.1:0'\n[local_proxy]\nlisten = '127.0.0.1:0'\n\
+                   auth = { username = 'u', password_ref = 'env:UNFS_SECRET_ABSENT' }";
+    assert!(run(missing, Some(TOKEN)).contains("not available"));
     assert!(run("engine.routing.default = ['proxy:x']", Some(TOKEN)).contains("unknown proxy"));
 }
 

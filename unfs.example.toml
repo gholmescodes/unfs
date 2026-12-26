@@ -4,6 +4,12 @@
 [api]
 listen = "127.0.0.1:7878"   # loopback addresses only
 
+# A local HTTP and SOCKS5 proxy, for browsers and other programs. Off unless this
+# section is present. Without auth, any program on this machine can use it.
+# [local_proxy]
+# listen = "127.0.0.1:7879"   # loopback addresses only
+# auth = { username = "me", password_ref = "env:UNFS_SECRET_LOCAL_PROXY" }
+
 [engine.dns]
 cache_size = 1024
 health_check_interval_secs = 0   # 0 = learn health from real queries only

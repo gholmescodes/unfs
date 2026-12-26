@@ -20,6 +20,7 @@ its own. `compat/` is a separate test tool built on the same public API; see
 | `diagnostics` | Bounded in-memory record of events and timings |
 | `engine` | Lifecycle, and the only place where the modules are combined |
 | `check` | End-to-end test requests |
+| `local_proxy` | HTTP and SOCKS5 server on loopback, for other programs |
 
 `proxy`, `routing` and `diagnostics` never open sockets. `routing` does not know how
 to connect, and `transport` does not know why it was asked to.
@@ -56,6 +57,16 @@ With `tunnel.required = true`, everything uses `Guarded`. The interface is check
 when each socket is opened, so protection does not depend on the monitoring task
 noticing a change. Sockets are bound to the interface, so an established
 connection cannot move to another one if the tunnel goes away.
+
+## Local proxy
+
+`LocalProxy` is a client of the engine's public API: each request becomes a call to
+`connect` or `connect_http`. Routing, tunnel protection and policy changes therefore
+apply to it without any code of its own.
+
+The first byte tells SOCKS5 from HTTP. Names are passed to the engine unresolved.
+Plain HTTP requests are rewritten to remove connection headers and the client's
+proxy password, and nothing identifying the proxy is added.
 
 ## Changing configuration
 
@@ -97,6 +108,11 @@ Limits to be aware of:
   roots plus `tls.extra_ca_files`. The operating system's store is not used, because
   OS verifiers may make network requests that UNFS cannot route.
 - **DNS answers are not validated with DNSSEC.**
+- **Without a password, any program or user on the machine can use the local proxy**,
+  including the upstream proxy or tunnel behind it. Setting one makes HTTP and SOCKS5
+  clients authenticate; browsers generally cannot do so for SOCKS5.
+- **The local proxy only covers what a program sends to it.** The program must be set
+  up not to bypass it, for example with WebRTC, or by resolving names itself.
 - **Anyone holding the API token controls the engine**, and can turn protection off.
 - **Enabling logs for the DNS library** through `UNFS_LOG` can log queried names.
 - UNFS does not disguise its traffic, and is not meant to evade network

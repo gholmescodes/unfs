@@ -67,6 +67,29 @@ curl -H "Authorization: Bearer $UNFS_API_TOKEN" http://127.0.0.1:7878/api/v1/sta
 DNS included. To change one setting, fetch the configuration, edit it and send it
 back. Changes last until the daemon exits.
 
+### Local proxy
+
+Programs with their own network stack, such as browsers, can send their traffic
+through UNFS by using it as a proxy. Turn it on in the configuration:
+
+```toml
+[local_proxy]
+listen = "127.0.0.1:7879"
+```
+
+HTTP and SOCKS5 clients share that port:
+
+```bash
+curl -x http://127.0.0.1:7879 https://example.com/
+```
+
+```bash
+curl -x socks5h://127.0.0.1:7879 https://example.com/
+```
+
+Without `auth`, any program on the machine can use it. Changes to this section need
+a restart. Rust applications can start one with `LocalProxy::bind`.
+
 ### As a library
 
 ```rust
@@ -129,6 +152,8 @@ established.
   binding to an interface.
 - **Tunnel guard:** attaches to an existing WireGuard or VPN interface, and
   blocks all UNFS traffic while a required tunnel is down.
+- **Local proxy:** HTTP (`CONNECT` and plain requests) and SOCKS5 on one loopback
+  port, with an optional password.
 - **Transports:** TCP with address racing, TLS 1.2 and 1.3, QUIC.
 - **Diagnostics:** status, timings and errors, without recording destinations
   unless asked to.
@@ -138,8 +163,8 @@ on macOS**. On other systems, anything that needs it fails instead of leaking.
 
 ## What does not exist yet
 
-- A local proxy listener, which a browser with its own network stack would need
-  in order to send its traffic through UNFS
+- UDP through the local proxy, so browsers using it fall back from HTTP/3
+- Connection reuse for plain `http://` requests through the local proxy
 - Starting or configuring a VPN; UNFS only attaches to one
 - QUIC or other UDP traffic through proxies
 - DNSSEC validation, `/etc/hosts`, and `.local` (mDNS) names

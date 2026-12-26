@@ -22,7 +22,7 @@ hickory-server = { version = "0.26.4", default-features = false, features = ["tl
 http = "1.4"
 http-body-util = "0.1"
 httparse = "1.10"
-hyper = { version = "1.9", features = ["client", "http1"] }
+hyper = { version = "1.9", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 if-addrs = "0.16"
 ipnet = { version = "2.11", features = ["serde"] }
