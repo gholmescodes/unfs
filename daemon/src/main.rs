@@ -6,11 +6,14 @@ mod api;
 use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 use tracing_subscriber::EnvFilter;
 use unfs::config::ProxyAuth;
 use unfs::{
@@ -19,6 +22,8 @@ use unfs::{
 
 const TOKEN_VARIABLE: &str = "UNFS_API_TOKEN";
 const MIN_TOKEN_LENGTH: usize = 32;
+/// How long API clients may take to finish once the daemon is stopping.
+const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The DNS library is silenced because its messages contain queried names.
 const DEFAULT_LOG_FILTER: &str =
     "warn,unfs=info,hickory_resolver=off,hickory_net=off,hickory_proto=off";
@@ -154,13 +159,30 @@ async fn run(engine: Engine, config: &DaemonConfig) -> Result<()> {
         None => None,
     };
     tracing::info!(address = %listener.local_addr()?, "management API listening");
-    axum::serve(listener, api::router(engine.clone(), token))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (stop_api, api_stopped) = oneshot::channel::<()>();
+    let api = axum::serve(listener, api::router(engine.clone(), token))
+        .with_graceful_shutdown(async {
+            let _ = api_stopped.await;
+        })
+        .into_future();
+    let mut api = std::pin::pin!(api);
+    tokio::select! {
+        result = &mut api => {
+            result?;
+            bail!("the management API stopped unexpectedly");
+        }
+        () = shutdown_signal() => {}
+    }
+
+    // Traffic stops first. A slow API client must not keep it flowing.
     if let Some(proxy) = local_proxy {
         proxy.shutdown().await;
     }
     engine.shutdown().await;
+    drop(stop_api);
+    if let Ok(result) = timeout(API_SHUTDOWN_TIMEOUT, api).await {
+        result?;
+    }
     Ok(())
 }
 

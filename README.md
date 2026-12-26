@@ -87,6 +87,9 @@ curl -x http://127.0.0.1:7879 https://example.com/
 curl -x socks5h://127.0.0.1:7879 https://example.com/
 ```
 
+[docs/browsers.md](docs/browsers.md) explains how to launch a separate Chromium
+through it, and what does not go through a proxy.
+
 Without `auth`, any program on the machine can use it. Changes to this section need
 a restart. Rust applications can start one with `LocalProxy::bind`.
 
